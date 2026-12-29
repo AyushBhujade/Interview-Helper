@@ -597,6 +597,125 @@ def test_answers_scroll_to_new_questions_and_streamed_text(monkeypatch):
     answers.close()
 
 
+def test_login_masks_password_and_allows_retry(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
+    from app.login import LoginDialog
+
+    app = QApplication.instance() or QApplication([])
+    dialog = LoginDialog("test-p\u00e4ssword")
+    dialog.show()
+    app.processEvents()
+    assert dialog.password_input.echoMode() == QLineEdit.Password
+
+    dialog.id_input.setText("wrong-user")
+    dialog.password_input.setText("test-p\u00e4ssword")
+    QTest.keyClick(dialog.password_input, Qt.Key_Return)
+    assert dialog.result() != QDialog.Accepted
+    assert "Incorrect" in dialog.error.text()
+    assert dialog.password_input.text() == ""
+
+    dialog.id_input.setText("technetics")
+    dialog.password_input.setText("wrong-password")
+    QTest.keyClick(dialog.password_input, Qt.Key_Return)
+    assert dialog.result() != QDialog.Accepted
+    assert dialog.password_input.text() == ""
+
+    dialog.password_input.setText("test-p\u00e4ssword")
+    QTest.keyClick(dialog.password_input, Qt.Key_Return)
+    assert dialog.result() == QDialog.Accepted
+    assert dialog.password_input.text() == ""
+    dialog.close()
+
+
+def test_missing_login_password_reports_configuration_error(monkeypatch):
+    import main as entry
+
+    class Application:
+        def setStyle(self, style):
+            pass
+
+        def setPalette(self, palette):
+            pass
+
+    messages = []
+    monkeypatch.delenv("APP_LOGIN_PASSWORD", raising=False)
+    monkeypatch.setattr(entry, "load_dotenv", lambda path: False)
+    monkeypatch.setattr(entry, "QApplication", lambda args: Application())
+    monkeypatch.setattr(entry.QMessageBox, "critical", lambda *args: messages.append(args[-1]))
+    monkeypatch.setattr(entry, "MainWindow", lambda: pytest.fail("Main window must not open"))
+    assert entry.main() == 1
+    assert "APP_LOGIN_PASSWORD" in messages[0]
+
+
+def test_login_cancel_does_not_open_main_window(monkeypatch):
+    import main as entry
+
+    class Application:
+        def setStyle(self, style):
+            pass
+
+        def setPalette(self, palette):
+            pass
+
+    class CancelledLogin:
+        def __init__(self, password):
+            pass
+
+        def exec(self):
+            return entry.QDialog.Rejected
+
+    monkeypatch.setenv("APP_LOGIN_PASSWORD", "test-password")
+    monkeypatch.setattr(entry, "load_dotenv", lambda path: False)
+    monkeypatch.setattr(entry, "QApplication", lambda args: Application())
+    monkeypatch.setattr(entry, "LoginDialog", CancelledLogin)
+    monkeypatch.setattr(entry, "MainWindow", lambda: pytest.fail("Main window must not open"))
+    assert entry.main() == 0
+
+
+def test_successful_login_opens_main_window_and_keeps_event_loop_running(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QWidget
+    import main as entry
+
+    app = QApplication.instance() or QApplication([])
+    login_class = entry.LoginDialog
+    shown = []
+    event_loop_running = []
+
+    class AcceptedLogin(login_class):
+        def __init__(self, password):
+            super().__init__(password)
+            QTimer.singleShot(0, self.sign_in)
+
+        def sign_in(self):
+            self.id_input.setText("technetics")
+            self.password_input.setText("test-password")
+            self._attempt_login()
+
+    class Window(QWidget):
+        def show(self):
+            shown.append(True)
+            super().show()
+
+            def finish():
+                event_loop_running.append(True)
+                app.quit()
+
+            QTimer.singleShot(50, finish)
+
+    monkeypatch.setenv("APP_LOGIN_PASSWORD", "test-password")
+    monkeypatch.setattr(entry, "load_dotenv", lambda path: False)
+    monkeypatch.setattr(entry, "QApplication", lambda args: app)
+    monkeypatch.setattr(entry, "LoginDialog", AcceptedLogin)
+    monkeypatch.setattr(entry, "MainWindow", Window)
+    assert entry.main() == 0
+    assert shown and event_loop_running
+
+
 @pytest.mark.parametrize(("build", "supported"), [(19041, True), (18363, False)])
 def test_capture_visibility_windows_version(monkeypatch, build, supported):
     from types import SimpleNamespace

@@ -11,9 +11,14 @@ that the call is being transcribed, because the audio is sent to Deepgram and th
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env   # then add DEEPGRAM_API_KEY and GROQ_API_KEY
+Copy-Item .env.example .env   # add DEEPGRAM_API_KEY, GROQ_API_KEY and APP_LOGIN_PASSWORD
 .\.venv\Scripts\python.exe main.py
 ```
+
+The login ID is `technetics`. Set `APP_LOGIN_PASSWORD` in the ignored `.env` or `.env.local`
+file; `.env.local` takes precedence over `.env`, while existing environment variables take
+precedence over both. This local login is a convenience gate, not protection against someone
+who can access the files or modify the application on the computer.
 
 ## Use
 
