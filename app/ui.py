@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, QTimer, Slot
 from PySide6.QtGui import QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -27,6 +28,7 @@ from app.context import load_document
 from app.deepgram_client import DeepgramTranscriber
 from app.groq_client import MAX_CONTEXT_CHARS, GroqClient
 from app.theme import STYLESHEET, light_palette
+from app.window_affinity import is_supported, set_exclude_from_capture
 from app.worker import Session
 
 
@@ -196,8 +198,11 @@ class MainWindow(QMainWindow):
         self.pause = QDoubleSpinBox()
         self.pause.setRange(0.5, 5.0)
         self.pause.setSingleStep(0.1)
-        self.pause.setValue(1.2)
+        self.pause.setValue(0.6)
         self.pause.setSuffix(" s")
+        self.pause.setToolTip(
+            "Wait this long after speech before transcribing. Increase it if questions are cut off."
+        )
         self.toggle = QPushButton("Start listening")
         self.toggle.setObjectName("primary")
         self.toggle.setCursor(Qt.PointingHandCursor)
@@ -205,6 +210,13 @@ class MainWindow(QMainWindow):
         clear = QPushButton("Clear conversation")
         clear.setToolTip("Also erases the memory used for follow-up questions")
         clear.clicked.connect(self.clear)
+        self.hide_from_share = QCheckBox("Hide from screen share")
+        self.hide_from_share.setToolTip(
+            "Exclude this window from supported screen captures. "
+            "Requires Windows 10 version 2004 or later; verify with your sharing app."
+        )
+        self.hide_from_share.setEnabled(is_supported())
+        self.hide_from_share.toggled.connect(self._on_hide_from_share_toggled)
         self.status = _label("", "hint")
         self.status.setWordWrap(True)
         self.pill = _label("Idle", "pill")
@@ -224,6 +236,7 @@ class MainWindow(QMainWindow):
         side.addSpacing(14)
         side.addWidget(self.toggle)
         side.addWidget(clear)
+        side.addWidget(self.hide_from_share)
         side.addStretch(1)
         side.addWidget(_label("STATUS", "section"))
         side.addWidget(self.status)
@@ -344,6 +357,17 @@ class MainWindow(QMainWindow):
         _restyle(self.toggle, listening)
         for widget in (self.devices, self.refresh, self.pause, self.resume, self.job):
             widget.setEnabled(not listening)
+
+    def _on_hide_from_share_toggled(self, checked: bool):
+        ok, error = set_exclude_from_capture(int(self.winId()), checked)
+        if not ok:
+            self.hide_from_share.blockSignals(True)
+            self.hide_from_share.setChecked(not checked)
+            self.hide_from_share.blockSignals(False)
+            self._set_status(error or "Could not change capture visibility", self.session is not None)
+            return
+        message = "Excluded from supported screen captures" if checked else "Visible in screen capture"
+        self._set_status(message, self.session is not None)
 
     def clear(self):
         listening = self.session is not None

@@ -36,6 +36,66 @@ def test_flush_ends_utterance_when_audio_stops():
     assert seg.flush() == []
 
 
+def test_shorter_pause_emits_after_600ms_of_silence():
+    seg = Segmenter(silence_ms=600, min_speech_ms=90, is_speech=lambda f: f[0] == 1)
+    assert seg.feed(VOICE * 10 + QUIET * 19) == []
+    assert len(seg.feed(QUIET)) == 1
+
+
+def test_capture_waits_only_until_silence_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from app import worker
+
+    clock = SimpleNamespace(now=0.0)
+    timeouts = []
+
+    class Chunks:
+        def get(self, timeout):
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                return VOICE * 10
+            clock.now = 0.55 if len(timeouts) == 2 else clock.now + timeout
+            raise worker.queue.Empty
+
+    class Capture:
+        rate = 16000
+        channels = 1
+        active = True
+        chunks = Chunks()
+
+        def __init__(self, device):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class IdentityConverter:
+        def __init__(self, rate, channels):
+            pass
+
+        def convert(self, chunk):
+            return chunk
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(worker, "LoopbackCapture", Capture)
+    monkeypatch.setattr(worker, "Converter", IdentityConverter)
+    monkeypatch.setattr(
+        worker, "Segmenter",
+        lambda silence_ms: Segmenter(
+            silence_ms=silence_ms, min_speech_ms=90, is_speech=lambda frame: frame[0] == 1
+        ),
+    )
+    session = Session(None, None, {}, 600, [], ("", ""))
+    session.event.connect(lambda s, kind, text: s.stop() if text.startswith("Captured") else None)
+    session._capture()
+    assert timeouts == pytest.approx([0.1, 0.1, 0.05])
+    assert clock.now == pytest.approx(0.6)
+    assert session._utterances.get_nowait().startswith(VOICE)
+
+
 def test_long_speech_is_split():
     assert len(segmenter(max_ms=150).feed(VOICE * 10)) == 2
 
@@ -100,3 +160,90 @@ def test_deepgram_error_is_reported():
     transport = httpx.MockTransport(lambda r: httpx.Response(401, text="Invalid credentials"))
     with pytest.raises(RuntimeError, match="401: Invalid credentials"):
         DeepgramTranscriber("k", transport=transport).transcribe(b"wav")
+
+
+def test_capture_visibility_toggle_and_failure(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [])
+    monkeypatch.setattr(ui, "is_supported", lambda: True)
+    calls = []
+
+    def set_affinity(hwnd, checked):
+        calls.append((hwnd, checked))
+        return (False, "Could not update visibility") if not checked else (True, None)
+
+    monkeypatch.setattr(ui, "set_exclude_from_capture", set_affinity)
+    window = ui.MainWindow()
+    window.hide_from_share.setChecked(True)
+    assert calls[-1][1] is True
+    assert window.hide_from_share.isChecked()
+    window.hide_from_share.setChecked(False)
+    assert calls[-1][1] is False
+    assert window.hide_from_share.isChecked()
+    assert window.status.text() == "Could not update visibility"
+    monkeypatch.setattr(ui, "set_exclude_from_capture", lambda hwnd, checked: (True, None))
+    window.hide_from_share.setChecked(False)
+    assert not window.hide_from_share.isChecked()
+    monkeypatch.setattr(ui, "set_exclude_from_capture", lambda hwnd, checked: (False, "Failed"))
+    window.hide_from_share.setChecked(True)
+    assert not window.hide_from_share.isChecked()
+    assert window.status.text() == "Failed"
+    window.close()
+    assert app is not None
+
+
+def test_capture_visibility_unsupported(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [])
+    monkeypatch.setattr(ui, "is_supported", lambda: False)
+    window = ui.MainWindow()
+    assert window.pause.value() == pytest.approx(0.6)
+    assert not window.hide_from_share.isEnabled()
+    window.close()
+    assert app is not None
+
+
+def test_capture_checkbox_checked_indicator_is_visible(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QCheckBox, QStyle, QStyleOptionButton
+    from app.theme import STYLESHEET
+
+    app = QApplication.instance() or QApplication([])
+    checkbox = QCheckBox("Hide from screen share")
+    checkbox.setStyleSheet(STYLESHEET)
+    checkbox.setChecked(True)
+    checkbox.show()
+    app.processEvents()
+    image = checkbox.grab().toImage()
+    scale = image.devicePixelRatio()
+    option = QStyleOptionButton()
+    checkbox.initStyleOption(option)
+    indicator = checkbox.style().subElementRect(QStyle.SE_CheckBoxIndicator, option, checkbox)
+    colors = [
+        image.pixelColor(round(x * scale), round(y * scale))
+        for x in range(indicator.left() + 4, indicator.right() - 3)
+        for y in range(indicator.top() + 4, indicator.bottom() - 3)
+    ]
+    assert any(color.red() > 230 and color.green() > 230 and color.blue() > 230 for color in colors)
+    assert any(color.blue() > 180 and color.red() < 150 for color in colors)
+    checkbox.close()
+
+
+@pytest.mark.parametrize(("build", "supported"), [(19041, True), (18363, False)])
+def test_capture_visibility_windows_version(monkeypatch, build, supported):
+    from types import SimpleNamespace
+    from app import window_affinity
+
+    monkeypatch.setattr(window_affinity.sys, "platform", "win32")
+    monkeypatch.setattr(
+        window_affinity.sys, "getwindowsversion", lambda: SimpleNamespace(build=build), raising=False
+    )
+    assert window_affinity.is_supported() is supported

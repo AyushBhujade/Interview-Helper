@@ -66,8 +66,12 @@ class Session(QObject):
                 speaking = False
                 last_audio = time.monotonic()
                 while not self._stop.is_set():
+                    timeout = 0.1
+                    if segmenter.speaking:
+                        remaining = self.silence_ms / 1000 - (time.monotonic() - last_audio)
+                        timeout = min(timeout, max(0.0, remaining))
                     try:
-                        chunk = capture.chunks.get(timeout=0.1)
+                        chunk = capture.chunks.get(timeout=timeout)
                     except queue.Empty:
                         if not capture.active:
                             raise OSError("The audio stream stopped. Check the output device.")

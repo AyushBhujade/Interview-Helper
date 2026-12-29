@@ -1,6 +1,10 @@
 """Application theme."""
 
+from pathlib import Path
+
 from PySide6.QtGui import QColor, QPalette
+
+CHECKMARK_URL = Path(__file__).with_name("checkmark.svg").resolve().as_posix()
 
 
 def light_palette() -> QPalette:
@@ -57,6 +61,21 @@ QPushButton#primary[listening="true"]:hover { background: #b91c1c; }
 
 QComboBox, QDoubleSpinBox { padding: 5px 8px; min-height: 22px; }
 
+QCheckBox {
+    spacing: 10px; padding: 8px 0; color: #1f2933;
+}
+QCheckBox::indicator {
+    width: 18px; height: 18px; border: 2px solid #6b7280;
+    border-radius: 4px; background: #ffffff;
+}
+QCheckBox::indicator:hover { border-color: #4f46e5; }
+QCheckBox::indicator:checked {
+    background: #4f46e5; border-color: #4f46e5;
+    image: url("CHECKMARK_URL");
+}
+QCheckBox:disabled { color: #9aa2b1; }
+QCheckBox::indicator:disabled { background: #f0f2f8; border-color: #cbd2df; }
+
 QPlainTextEdit, QTextBrowser {
     background: #ffffff; border: none;
     selection-background-color: #c7d2fe; selection-color: #1f2933;
@@ -74,4 +93,4 @@ QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: #cbd2df; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-"""
+""".replace("CHECKMARK_URL", CHECKMARK_URL)
