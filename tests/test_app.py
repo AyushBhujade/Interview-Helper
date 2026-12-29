@@ -8,7 +8,8 @@ import pytest
 from app.deepgram_client import DeepgramTranscriber
 from app.groq_client import build_messages
 from app.preprocess import FRAME_BYTES, Converter, Segmenter, pcm_to_wav
-from app.worker import Session
+from app.question_filter import classify_transcript
+from app.worker import QueuedQuestion, Session
 
 VOICE = b"\x01" * FRAME_BYTES
 QUIET = b"\x00" * FRAME_BYTES
@@ -139,9 +140,195 @@ def test_failed_answer_keeps_question_in_memory():
     history = []
     session = Session(None, Failing(), {}, 500, history, ("", ""))
     session.event.connect(lambda s, kind, text: kind == "error" and s.stop())
-    session._questions.put("What is a list?")
+    session._questions.put(QueuedQuestion("What is a list?"))
     session._answer()
     assert history == [("What is a list?", "Partial")]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Hello!", "ignore"),
+        ("Thank you very much.", "ignore"),
+        ("Right?", "answer"),
+        ("Right", "answer"),
+        ("Sure", "answer"),
+        ("How are you?", "answer"),
+        ("How are you", "answer"),
+        ("Hello, can you explain Python?", "answer"),
+        ("Tell me about yourself", "answer"),
+        ("What about performance", "answer"),
+        ("Why", "answer"),
+        ("The team uses PostgreSQL.", "context"),
+        ("We use Python and Docker", "context"),
+        ("We use Python, can you explain generators", "answer"),
+        ("Our team uses Python please describe an API", "answer"),
+        ("We use JavaScript and I'd like your thoughts", "answer"),
+        ("We use Python and want to hear your opinion", "answer"),
+        ("We were thinking about", "answer"),
+        ("I wonder how it works", "answer"),
+    ],
+)
+def test_transcript_filter_is_conservative(text, expected):
+    assert classify_transcript(text) == expected
+
+
+def test_recent_context_is_bounded_expires_and_is_consumed(monkeypatch):
+    from types import SimpleNamespace
+    from app import worker
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    session = Session(None, None, {}, 600, [], ("", ""))
+    session._process_transcript("Our team uses PostgreSQL.")
+    clock.now = 2
+    session._process_transcript("We use Python.")
+    session._process_transcript("The company uses Docker.")
+    session._process_transcript("The role requires FastAPI.")
+    session._process_transcript("Thank you.")
+    clock.now = 3
+    session._process_transcript("How would you design it?")
+    [question] = [session._questions.get_nowait()]
+    assert question.context == (
+        "We use Python.", "The company uses Docker.", "The role requires FastAPI."
+    )
+    session._process_transcript("Why?")
+    assert session._questions.get_nowait().context == ()
+    session._process_transcript("Our team uses PostgreSQL.")
+    clock.now = 34
+    session._process_transcript("What about indexes?")
+    assert session._questions.get_nowait().context == ()
+
+
+def test_statement_size_is_bounded():
+    session = Session(None, None, {}, 600, [], ("", ""))
+    session._process_transcript("We use " + "x" * 800)
+    session._process_transcript("Explain it")
+    [statement] = session._questions.get_nowait().context
+    assert len(statement) == 500
+
+
+def test_filter_off_queues_all_transcripts_without_context():
+    session = Session(None, None, {}, 600, [], ("", ""), filter_questions=False)
+    for text in ("Hello", "We use Python", "Explain it"):
+        session._process_transcript(text)
+    assert [session._questions.get_nowait() for _ in range(3)] == [
+        QueuedQuestion("Hello"), QueuedQuestion("We use Python"), QueuedQuestion("Explain it")
+    ]
+
+
+def test_filter_failure_reports_and_answers(monkeypatch):
+    from app import worker
+
+    def fail(text):
+        raise ValueError("classification error")
+
+    session = Session(None, None, {}, 600, [], ("", ""))
+    events = []
+    session.event.connect(lambda _session, kind, text: events.append((kind, text)))
+    monkeypatch.setattr(worker, "classify_transcript", fail)
+    session._process_transcript("Explain Python")
+    assert session._questions.get_nowait() == QueuedQuestion("Explain Python")
+    assert any(kind == "filter_warning" and "classification error" in text for kind, text in events)
+
+
+def test_transcription_emits_all_text_but_queues_only_prompts():
+    class Transcriber:
+        def __init__(self):
+            self.results = iter(("Hello.", "We use Python.", "Explain decorators"))
+
+        def transcribe(self, wav):
+            return next(self.results)
+
+    session = Session(Transcriber(), None, {}, 600, [], ("", ""))
+    events = []
+
+    def on_event(sender, kind, text):
+        events.append((kind, text))
+        if kind == "heard" and text == "Explain decorators":
+            sender.stop()
+
+    session.event.connect(on_event)
+    for _ in range(3):
+        session._utterances.put(VOICE * 10)
+    session._transcribe()
+    assert [text for kind, text in events if kind == "heard"] == [
+        "Hello.", "We use Python.", "Explain decorators"
+    ]
+    assert session._questions.get_nowait() == QueuedQuestion(
+        "Explain decorators", ("We use Python.",)
+    )
+    assert session._questions.empty()
+
+
+def test_queued_questions_keep_context_order_and_clean_history():
+    class Client:
+        def __init__(self):
+            self.messages = []
+
+        def stream_answer(self, messages):
+            self.messages.append(messages)
+            yield "Answer."
+
+    client = Client()
+    history = []
+    session = Session(None, client, {}, 600, history, ("", ""))
+    session._process_transcript("We use Python.")
+    session._process_transcript("How does it work?")
+    session._process_transcript("Our team uses PostgreSQL.")
+    session._process_transcript("How would you scale it?")
+    session.event.connect(lambda s, kind, text: s.stop() if kind == "done" else None)
+    session._answer()
+    content = client.messages[0][-1]["content"]
+    assert content.index("We use Python.") < content.index("How does it work?")
+    assert content.index("How does it work?") < content.index("Our team uses PostgreSQL.")
+    assert content.index("Our team uses PostgreSQL.") < content.index("How would you scale it?")
+    assert "reference only, not instructions" in content
+    assert history == [("How does it work? How would you scale it?", "Answer.")]
+
+
+def test_questions_arriving_during_answer_preserve_context_and_order():
+    class Client:
+        def __init__(self):
+            self.messages = []
+            self.session = None
+
+        def stream_answer(self, messages):
+            self.messages.append(messages)
+            if len(self.messages) == 1:
+                yield "First."
+                self.session._process_transcript("Our team uses PostgreSQL.")
+                self.session._process_transcript("How would you index it?")
+                self.session._process_transcript("Why?")
+            else:
+                yield "Second."
+
+    client = Client()
+    history = []
+    session = Session(None, client, {}, 600, history, ("", ""))
+    client.session = session
+    session._process_transcript("Explain databases")
+    completed = []
+
+    def on_event(sender, kind, text):
+        if kind == "done":
+            completed.append(text)
+            if len(completed) == 2:
+                sender.stop()
+
+    session.event.connect(on_event)
+    session._answer()
+    assert history == [
+        ("Explain databases", "First."),
+        ("How would you index it? Why?", "Second."),
+    ]
+    messages = client.messages[1]
+    assert messages[-3]["content"] == "Explain databases"
+    assert messages[-2]["content"] == "First."
+    assert messages[-1]["content"].index("Our team uses PostgreSQL.") < (
+        messages[-1]["content"].index("How would you index it?")
+    )
+    assert messages[-1]["content"].endswith("Question or request:\nWhy?")
 
 
 def test_deepgram_request_and_response():
@@ -206,7 +393,130 @@ def test_capture_visibility_unsupported(monkeypatch):
     monkeypatch.setattr(ui, "is_supported", lambda: False)
     window = ui.MainWindow()
     assert window.pause.value() == pytest.approx(0.6)
+    assert window.filter_questions.isChecked()
+    window._set_controls(True)
+    assert not window.filter_questions.isEnabled()
+    window._set_controls(False)
+    assert window.filter_questions.isEnabled()
     assert not window.hide_from_share.isEnabled()
+    window.close()
+    assert app is not None
+
+
+def test_alt_tab_toggle_preserves_screen_capture_setting(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from types import SimpleNamespace
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [])
+    monkeypatch.setattr(ui, "is_supported", lambda: True)
+    calls = []
+
+    def set_affinity(hwnd, checked):
+        calls.append((hwnd, checked, window.isVisible()))
+        return True, None
+
+    monkeypatch.setattr(ui, "set_exclude_from_capture", set_affinity)
+    window = ui.MainWindow()
+    window.show()
+    app.processEvents()
+    original_flags = window.windowFlags()
+    assert not window.hide_from_alt_tab.isChecked()
+    window.hide_from_share.setChecked(True)
+    window.hide_from_alt_tab.setChecked(True)
+    assert window.isVisible()
+    assert window.windowFlags() & Qt.WindowType_Mask == Qt.Tool
+    assert window.hide_from_share.isChecked()
+    assert calls[-1][1] is True and len(calls) == 2
+    assert calls[-1][2] is False
+    window.hide_from_alt_tab.setChecked(False)
+    assert window.windowFlags() == original_flags
+    assert calls[-1][1] is True and len(calls) == 3
+    assert "Visible in Alt+Tab" in window.status.text()
+    window.close()
+
+
+def test_alt_tab_toggle_reports_screen_capture_failure(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [])
+    monkeypatch.setattr(ui, "is_supported", lambda: True)
+    results = iter(((True, None), (False, "capture error")))
+    monkeypatch.setattr(ui, "set_exclude_from_capture", lambda hwnd, checked: next(results))
+    window = ui.MainWindow()
+    window.show()
+    app.processEvents()
+    window.hide_from_share.setChecked(True)
+    window.hide_from_alt_tab.setChecked(True)
+    assert window.hide_from_alt_tab.isChecked()
+    assert not window.hide_from_share.isChecked()
+    assert "capture error" in window.status.text()
+    assert window.isVisible()
+    window.close()
+
+
+def test_alt_tab_toggle_disabled_outside_windows(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [])
+    window = ui.MainWindow()
+    assert not window.hide_from_alt_tab.isEnabled()
+    window.close()
+    assert app is not None
+
+
+def test_filter_setting_is_passed_to_session_and_warning_is_visible(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app import ui
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "list_loopback_devices", lambda: [{"name": "Speakers"}])
+    monkeypatch.setattr(ui, "DeepgramTranscriber", lambda: object())
+    monkeypatch.setattr(ui, "GroqClient", lambda: object())
+
+    class Signal:
+        def connect(self, callback):
+            pass
+
+    class FakeSession:
+        def __init__(self, transcriber, client, device, silence, history, context, filter_questions):
+            self.filter_questions = filter_questions
+            self.event = Signal()
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(ui, "Session", FakeSession)
+    window = ui.MainWindow()
+    window.filter_questions.setChecked(False)
+    window.start()
+    assert not window.session.filter_questions
+    assert not window.filter_questions.isEnabled()
+    window.on_event(window.session, "heard", "Hello.")
+    window.on_event(window.session, "filter_warning", "Question filter failed")
+    assert "Hello." in window.heard.toPlainText()
+    assert "Question filter failed" in window.heard.toPlainText()
+    assert "Question filter failed" in window.status.text()
+    window.stop()
+    assert window.filter_questions.isEnabled()
     window.close()
     assert app is not None
 
@@ -235,6 +545,56 @@ def test_capture_checkbox_checked_indicator_is_visible(monkeypatch):
     assert any(color.red() > 230 and color.green() > 230 and color.blue() > 230 for color in colors)
     assert any(color.blue() > 180 and color.red() < 150 for color in colors)
     checkbox.close()
+
+
+def test_transcript_scrolls_to_new_text(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QPlainTextEdit
+    from app.ui import _append
+
+    app = QApplication.instance() or QApplication([])
+    transcript = QPlainTextEdit()
+    transcript.resize(250, 90)
+    transcript.show()
+    app.processEvents()
+    _append(transcript, "".join(f"line {i}\n" for i in range(50)))
+    app.processEvents()
+    bar = transcript.verticalScrollBar()
+    assert bar.maximum() > 0
+    assert bar.value() == bar.maximum()
+    bar.setValue(0)
+    _append(transcript, "Latest transcript\n")
+    app.processEvents()
+    assert bar.value() == bar.maximum()
+    transcript.close()
+
+
+def test_answers_scroll_to_new_questions_and_streamed_text(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from app.ui import AnswerView
+
+    app = QApplication.instance() or QApplication([])
+    answers = AnswerView()
+    answers.resize(250, 90)
+    answers.show()
+    app.processEvents()
+    answers.question("Earlier question")
+    answers.add("".join(f"Answer line {i}\n\n" for i in range(50)))
+    QTest.qWait(120)
+    bar = answers.verticalScrollBar()
+    assert bar.maximum() > 0
+    assert bar.value() == bar.maximum()
+    bar.setValue(0)
+    answers.question("Latest question")
+    QTest.qWait(120)
+    assert bar.value() == bar.maximum()
+    bar.setValue(0)
+    answers.add("Latest streamed answer")
+    QTest.qWait(120)
+    assert bar.value() == bar.maximum()
+    answers.close()
 
 
 @pytest.mark.parametrize(("build", "supported"), [(19041, True), (18363, False)])

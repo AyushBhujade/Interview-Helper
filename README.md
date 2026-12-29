@@ -27,12 +27,21 @@ Copy-Item .env.example .env   # then add DEEPGRAM_API_KEY and GROQ_API_KEY
 4. Optionally select **Hide from screen share** (Windows 10 version 2004 or later). This asks
    Windows to exclude the main window from supported screen captures. It is not a guarantee:
    verify the result with your sharing or recording application before relying on it.
+5. Optionally select **Hide from Alt+Tab** (Windows). This also removes the taskbar button.
+   Keep the window open: if minimized, it may be difficult to restore until you restart the app.
 
 Only system output is captured, not your microphone. Other sounds playing on the same device
-are transcribed too.
+are transcribed too. The transcript and answers automatically scroll to new content.
 
 Deepgram transcription and Groq response generation happen after the pause. Their latency
 depends on the audio length, network, selected model and service load.
+
+**Filter non-questions** is enabled by default and can be changed before listening starts.
+It skips clear greetings and fillers, and keeps up to three recognizable factual statements
+for 30 seconds as context for the next question. Other ambiguous speech is sent to Groq to
+avoid missing questions or requests; the filter cannot distinguish speakers or guarantee that
+only questions are sent. All speech segments are still sent to Deepgram and shown in the
+transcript. Turn the filter off to send every nonempty transcript to Groq.
 
 Follow-up questions are answered using a memory of the interview: the latest 6 exchanges in
 full and up to 30 older ones condensed. It holds the suggested answers, not what you actually

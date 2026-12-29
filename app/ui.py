@@ -1,5 +1,6 @@
 """Main window."""
 
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Slot
@@ -34,12 +35,10 @@ from app.worker import Session
 
 def _append(box: QPlainTextEdit, text: str):
     bar = box.verticalScrollBar()
-    follow = bar.value() >= bar.maximum() - 4
     cursor = QTextCursor(box.document())
     cursor.movePosition(QTextCursor.End)
     cursor.insertText(text)
-    if follow:
-        bar.setValue(bar.maximum())
+    bar.setValue(bar.maximum())
 
 
 def _label(text: str, name: str) -> QLabel:
@@ -108,13 +107,11 @@ class AnswerView(QTextBrowser):
     def render_now(self):
         self._timer.stop()
         bar = self.verticalScrollBar()
-        position = bar.value()
-        follow = position >= bar.maximum() - 4
         self.document().setMarkdown(
             self.markdown,
             QTextDocument.MarkdownDialectGitHub | QTextDocument.MarkdownNoHTML,
         )
-        bar.setValue(bar.maximum() if follow else position)
+        bar.setValue(bar.maximum())
 
 
 class ContextEditor(QWidget):
@@ -210,6 +207,12 @@ class MainWindow(QMainWindow):
         clear = QPushButton("Clear conversation")
         clear.setToolTip("Also erases the memory used for follow-up questions")
         clear.clicked.connect(self.clear)
+        self.filter_questions = QCheckBox("Filter non-questions")
+        self.filter_questions.setChecked(True)
+        self.filter_questions.setToolTip(
+            "Skip clear greetings and some statements. Unclear speech is answered; "
+            "recent statements may be sent as context."
+        )
         self.hide_from_share = QCheckBox("Hide from screen share")
         self.hide_from_share.setToolTip(
             "Exclude this window from supported screen captures. "
@@ -217,6 +220,12 @@ class MainWindow(QMainWindow):
         )
         self.hide_from_share.setEnabled(is_supported())
         self.hide_from_share.toggled.connect(self._on_hide_from_share_toggled)
+        self.hide_from_alt_tab = QCheckBox("Hide from Alt+Tab")
+        self.hide_from_alt_tab.setToolTip(
+            "Also removes the taskbar button. If minimized, the window may be difficult to restore."
+        )
+        self.hide_from_alt_tab.setEnabled(sys.platform == "win32")
+        self.hide_from_alt_tab.toggled.connect(self._on_hide_from_alt_tab_toggled)
         self.status = _label("", "hint")
         self.status.setWordWrap(True)
         self.pill = _label("Idle", "pill")
@@ -236,7 +245,9 @@ class MainWindow(QMainWindow):
         side.addSpacing(14)
         side.addWidget(self.toggle)
         side.addWidget(clear)
+        side.addWidget(self.filter_questions)
         side.addWidget(self.hide_from_share)
+        side.addWidget(self.hide_from_alt_tab)
         side.addStretch(1)
         side.addWidget(_label("STATUS", "section"))
         side.addWidget(self.status)
@@ -336,12 +347,13 @@ class MainWindow(QMainWindow):
             int(self.pause.value() * 1000),
             self.history,
             (self.resume.text.toPlainText(), self.job.text.toPlainText()),
+            self.filter_questions.isChecked(),
         )
         self.session.event.connect(self.on_event)
         self.session.start()
         self._set_controls(listening=True)
         self._set_status(
-            "Listening: audio is sent to Deepgram, transcripts to Groq", listening=True
+            "Listening: audio is sent to Deepgram, prompts to Groq", listening=True
         )
 
     def stop(self, message: str = "Stopped"):
@@ -355,7 +367,9 @@ class MainWindow(QMainWindow):
     def _set_controls(self, listening: bool):
         self.toggle.setText("Stop listening" if listening else "Start listening")
         _restyle(self.toggle, listening)
-        for widget in (self.devices, self.refresh, self.pause, self.resume, self.job):
+        for widget in (
+            self.devices, self.refresh, self.pause, self.resume, self.job, self.filter_questions
+        ):
             widget.setEnabled(not listening)
 
     def _on_hide_from_share_toggled(self, checked: bool):
@@ -367,6 +381,28 @@ class MainWindow(QMainWindow):
             self._set_status(error or "Could not change capture visibility", self.session is not None)
             return
         message = "Excluded from supported screen captures" if checked else "Visible in screen capture"
+        self._set_status(message, self.session is not None)
+
+    def _on_hide_from_alt_tab_toggled(self, checked: bool):
+        self.setWindowFlag(Qt.Tool, checked)
+        capture_error = None
+        if self.hide_from_share.isChecked():
+            ok, error = set_exclude_from_capture(int(self.winId()), True)
+            if not ok:
+                self.hide_from_share.blockSignals(True)
+                self.hide_from_share.setChecked(False)
+                self.hide_from_share.blockSignals(False)
+                capture_error = error or "unknown error"
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if capture_error:
+            self._set_status(
+                f"Screen capture exclusion could not be reapplied: {capture_error}",
+                self.session is not None,
+            )
+            return
+        message = "Hidden from Alt+Tab and taskbar" if checked else "Visible in Alt+Tab and taskbar"
         self._set_status(message, self.session is not None)
 
     def clear(self):
@@ -388,6 +424,9 @@ class MainWindow(QMainWindow):
         elif kind == "heard":
             _append(self.heard, f"{text}\n")
             self._set_status("Listening", listening=True)
+        elif kind == "filter_warning":
+            _append(self.heard, f"[{text}]\n")
+            self._set_status(text, listening=True)
         elif kind == "question":
             self.answers.question(text)
         elif kind == "token":
