@@ -349,6 +349,80 @@ def test_deepgram_error_is_reported():
         DeepgramTranscriber("k", transport=transport).transcribe(b"wav")
 
 
+def test_deepgram_switches_to_backup_key_and_stays_on_it(monkeypatch):
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "old, new")
+    used = []
+
+    def handler(request):
+        used.append(request.headers["Authorization"])
+        if used[-1] == "Token old":
+            return httpx.Response(402, text="Insufficient credits")
+        body = {"results": {"channels": [{"alternatives": [{"transcript": "Hi"}]}]}}
+        return httpx.Response(200, json=body)
+
+    stt = DeepgramTranscriber(transport=httpx.MockTransport(handler))
+    assert [stt.transcribe(b"wav"), stt.transcribe(b"wav")] == ["Hi", "Hi"]
+    assert used == ["Token old", "Token new", "Token new"]
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(401, 2), (400, 1), (500, 1)])
+def test_deepgram_tries_other_keys_only_for_key_errors(monkeypatch, status, attempts):
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "a,b")
+    used = []
+
+    def handler(request):
+        used.append(request)
+        return httpx.Response(status, text="nope")
+
+    with pytest.raises(RuntimeError, match=f"{status}: nope"):
+        DeepgramTranscriber(transport=httpx.MockTransport(handler)).transcribe(b"wav")
+    assert len(used) == attempts
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "switches"),
+    [
+        (429, {"error": {"message": "rate limit"}}, True),
+        (401, {"error": {"message": "expired"}}, True),
+        (400, {"error": {"code": "blocked_api_access"}}, True),
+        (400, {"error": {"message": "bad request"}}, False),
+    ],
+)
+def test_groq_backup_key(monkeypatch, status, body, switches):
+    from app import groq_client
+
+    real_groq = groq_client.Groq
+    used = []
+
+    def handler(request):
+        used.append(request.headers["Authorization"])
+        if used[-1] == "Bearer old":
+            return httpx.Response(status, json=body)
+        chunk = '{"id":"1","object":"chat.completion.chunk","created":0,"model":"m",' \
+            '"choices":[{"index":0,"delta":{"content":"Hi"}}]}'
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=f"data: {chunk}\n\ndata: [DONE]\n\n",
+        )
+
+    def make_groq(**kwargs):
+        http_client = httpx.Client(transport=httpx.MockTransport(handler))
+        return real_groq(http_client=http_client, **kwargs)
+
+    monkeypatch.setattr(groq_client, "Groq", make_groq)
+    monkeypatch.setenv("GROQ_API_KEY", "old,new")
+    client = groq_client.GroqClient()
+    if switches:
+        assert list(client.stream_answer([])) == ["Hi"]
+        assert list(client.stream_answer([])) == ["Hi"]
+        assert used == ["Bearer old", "Bearer new", "Bearer new"]
+    else:
+        with pytest.raises(groq_client.APIStatusError):
+            list(client.stream_answer([]))
+        assert used == ["Bearer old"]
+
+
 def test_capture_visibility_toggle_and_failure(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication

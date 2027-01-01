@@ -4,7 +4,9 @@ import os
 import re
 from pathlib import Path
 
-from groq import Groq
+from groq import APIConnectionError, APIStatusError, Groq, InternalServerError
+
+from app.api_keys import KEY_ERROR_STATUSES, KeyRing, load_keys
 
 PROMPT_FILE = Path(__file__).resolve().parent.parent / "prompt.md"
 
@@ -75,19 +77,49 @@ def build_messages(
     return messages
 
 
+def _is_key_error(error: APIStatusError) -> bool:
+    # Groq reports a reached spend limit or a restricted organization as a 400.
+    return error.status_code in KEY_ERROR_STATUSES or (
+        error.status_code == 400
+        and any(code in str(error) for code in ("blocked_api_access", "organization_restricted"))
+    )
+
+
 class GroqClient:
     def __init__(self, api_key: str | None = None):
-        self._client = Groq(api_key=api_key or os.environ["GROQ_API_KEY"], timeout=30)
+        keys = [api_key] if api_key else load_keys("GROQ_API_KEY")
+        self._keys = KeyRing([Groq(api_key=key, timeout=30) for key in keys])
         self.llm_model = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
 
     def stream_answer(self, messages: list[dict]):
         options = {}
         if "gpt-oss" in self.llm_model:
             options["reasoning_effort"] = "low"
-        stream = self._client.chat.completions.create(
+        stream = self._create_stream(
             model=self.llm_model, messages=messages, stream=True, **options
         )
         with stream:
             for chunk in stream:
                 if chunk.choices and chunk.choices[0].delta.content:
                     yield chunk.choices[0].delta.content
+
+    def _create_stream(self, **request):
+        for index, client, is_last in self._keys.candidates():
+
+            def create(retries):
+                return client.with_options(max_retries=retries).chat.completions.create(**request)
+
+            try:
+                try:
+                    # Don't let the SDK wait out a rate limit while a backup key is available.
+                    stream = create(2 if is_last else 0)
+                except (APIConnectionError, InternalServerError):
+                    if is_last:
+                        raise
+                    stream = create(1)
+            except APIStatusError as error:
+                if is_last or not _is_key_error(error):
+                    raise
+                continue
+            self._keys.keep(index)
+            return stream

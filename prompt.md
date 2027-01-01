@@ -137,6 +137,7 @@ Use it as the source of truth for personal experience, projects, technologies, r
 Connect the candidate's real experience with the JD wherever possible.
 
 Never invent or exaggerate personal history.
+Pause auto-answer
 
 `<!-- section: job_guide -->`
 

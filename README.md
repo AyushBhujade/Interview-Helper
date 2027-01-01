@@ -20,6 +20,39 @@ file; `.env.local` takes precedence over `.env`, while existing environment vari
 precedence over both. This local login is a convenience gate, not protection against someone
 who can access the files or modify the application on the computer.
 
+## Backup API keys
+
+`GROQ_API_KEY` and `DEEPGRAM_API_KEY` each accept several keys separated by commas:
+
+```
+GROQ_API_KEY=first_key,second_key
+DEEPGRAM_API_KEY=first_key,second_key
+```
+
+If a key is invalid, expired, out of credit or rate limited, the same request is sent with the
+next key, which stays in use until it fails or you click **Start listening** again. Network and
+server errors do not switch keys. Groq applies rate limits per organization, so two keys from
+one organization share the same limit. Follow each provider's terms on accounts and free credit.
+
+## Build a Windows executable
+
+The following Nuitka build embeds `.env` and `.env.local` along with the prompt and UI assets.
+Both configuration files must exist before building. Run this from the project directory on
+Windows with a supported C compiler installed:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install nuitka
+.\.venv\Scripts\python.exe -m nuitka --onefile --onefile-no-compression --enable-plugin=pyside6 --windows-console-mode=disable --assume-yes-for-downloads --output-dir=dist --output-filename=InterviewHelper.exe --include-data-files=.env=.env --include-data-files=.env.local=.env.local --include-data-files=prompt.md=prompt.md --include-data-files=app\checkmark.svg=app\checkmark.svg main.py
+```
+
+The executable is `dist\InterviewHelper.exe`. Rebuild it after changing the bundled
+configuration or prompt. Build intermediates can contain unencrypted copies of configuration
+files and are ignored by Git.
+
+**Security:** Anyone with the executable can extract its API keys and login password and use
+them, potentially incurring charges. Only share it with people you trust. A backend or
+user-provided API keys are safer for wider distribution.
+
 ## Use
 
 1. Optionally add your resume and job description: upload a PDF (DOCX and TXT also work) or
